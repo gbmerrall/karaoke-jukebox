@@ -52,8 +52,10 @@ MPV_OPTIONS = {
 IDLE_DELAY = 15.0  # seconds of nothing playing before the screensaver starts
 POLL_INTERVAL = 0.2  # seconds between checks in the play() wait loops
 LOAD_TIMEOUT = 10.0  # seconds for mpv to confirm a file loaded (else FAILED)
-NEXT_UP_THRESHOLD = 15.0  # seconds of time-remaining that triggers the overlay
-NEXT_UP_DURATION = 15.0  # seconds the overlay stays on screen
+# The "up next" overlay's trigger point and on-screen time are read from
+# settings at fire time (NEXT_UP_THRESHOLD / NEXT_UP_DURATION in .env), not
+# captured here: settings.data_dir and friends can be overridden after this
+# module is imported, and tests monkeypatch them per-case.
 OSD_FONT_FILENAME = "Roboto-Regular.ttf"  # expected under osd_fonts_dir (data/)
 
 # libmpv numeric end-file reason codes (mpv_end_file_reason in client.h).
@@ -557,14 +559,14 @@ class MpvPlayer:
             if not self._song_in_progress or self._next_up_shown:
                 return
             text = self._next_up_text
-            if text is None or value is None or value > NEXT_UP_THRESHOLD:
+            if text is None or value is None or value > settings.next_up_threshold:
                 return
             self._next_up_shown = True
             player = self._player
         logger.debug(f"Next-up overlay firing at time-remaining={value:.1f}s")
         if player is not None:
             try:
-                player.show_text(text, duration=int(NEXT_UP_DURATION * 1000))
+                player.show_text(text, duration=int(settings.next_up_duration * 1000))
             except Exception as e:
                 logger.warning(f"Failed to show next-up overlay: {e}")
 

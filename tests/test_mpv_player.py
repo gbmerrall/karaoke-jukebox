@@ -781,6 +781,27 @@ def test_overlay_shown_once_at_threshold(make_backend):
     assert result["outcome"] is PlaybackOutcome.FINISHED
 
 
+def test_overlay_timings_come_from_settings(make_backend, monkeypatch):
+    """NEXT_UP_THRESHOLD / NEXT_UP_DURATION drive the trigger and display time."""
+    monkeypatch.setattr(settings, "next_up_threshold", 30.0)
+    monkeypatch.setattr(settings, "next_up_duration", 5.0)
+    player, handle = make_backend()
+    _add_video()
+    thread, result, _, _ = _start_play_with_next_up(
+        player, next_up_text="Up next: Song — for Bob"
+    )
+    assert player._load_confirmed.wait(2)
+
+    handle.fire_time_remaining(35)  # above the raised threshold
+    assert handle.show_text_calls == []
+    handle.fire_time_remaining(30)  # at it: fires, for the configured 5s
+    assert handle.show_text_calls == [("Up next: Song — for Bob", 5000)]
+
+    handle.fire_end_file(b"eof")
+    thread.join(timeout=2)
+    assert result["outcome"] is PlaybackOutcome.FINISHED
+
+
 def test_overlay_ignores_time_remaining_before_load_confirms(make_backend):
     """Stale observations during the load window never fire the overlay.
 

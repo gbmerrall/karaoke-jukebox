@@ -55,6 +55,13 @@ class Settings(BaseSettings):
     # None = disabled (black screen when idle).
     idle_video_path: Optional[Path] = None
 
+    # mpv only: the "up next" overlay naming the next singer. THRESHOLD is the
+    # time-remaining in the current song that triggers it; DURATION is how long
+    # it stays on screen. Both in seconds. Equal by default, so the overlay
+    # appears with 15s to go and stays up until the song ends.
+    next_up_threshold: float = 15.0
+    next_up_duration: float = 15.0
+
     # Single-admin-only operating mode: rejects non-admin login and exposes
     # an admin search-and-queue-for-others card. Off by default.
     pilot_mode: bool = False
@@ -127,6 +134,21 @@ class Settings(BaseSettings):
         if v_lower not in ("chromecast", "mpv"):
             raise ValueError(f"PLAYER_BACKEND must be 'chromecast' or 'mpv'. Got: {v}")
         return v_lower
+
+    @field_validator("next_up_threshold", "next_up_duration")
+    @classmethod
+    def validate_next_up_seconds(cls, v: float, info) -> float:
+        """Reject non-positive overlay timings (fail fast on a typo'd .env).
+
+        Zero or negative would silently disable the overlay: the threshold
+        would never be crossed, or mpv would be asked to show text for no
+        time at all.
+        """
+        if v <= 0:
+            raise ValueError(
+                f"{info.field_name.upper()} must be greater than 0 seconds. Got: {v}"
+            )
+        return v
 
     @field_validator("idle_video_path", mode="before")
     @classmethod
