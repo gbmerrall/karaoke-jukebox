@@ -61,9 +61,22 @@ class FakeMpvHandle:
 
         return decorator
 
+    def observe_property(self, name, fn):
+        self.observers[name] = fn
+
     def property_observer(self, name):
+        """Mirrors python-mpv's decorator, INCLUDING its bound-method trap.
+
+        The real decorator stashes an unobserve helper on the callback
+        itself, which raises AttributeError for a bound method (no
+        __dict__). Reproduced here so production code that reaches for the
+        decorator instead of observe_property fails in tests too, rather
+        than only on the Pi at startup.
+        """
+
         def decorator(fn):
-            self.observers[name] = fn
+            self.observe_property(name, fn)
+            fn.unobserve_mpv_properties = lambda: None
             return fn
 
         return decorator

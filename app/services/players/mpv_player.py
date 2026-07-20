@@ -166,7 +166,11 @@ class MpvPlayer:
                 import mpv as mpv_module  # ty: ignore[unresolved-import]
             player = mpv_module.MPV(**options)
             player.event_callback("end-file")(self._on_end_file)
-            player.property_observer("time-remaining")(self._on_time_remaining)
+            # observe_property, not the property_observer decorator: the
+            # decorator stashes an unobserve helper ON the callback, which
+            # fails for a bound method (no __dict__). event_callback above is
+            # safe because it sets its helper on an internal wrapper instead.
+            player.observe_property("time-remaining", self._on_time_remaining)
             return player
         except Exception as e:
             logger.error(f"mpv initialization failed: {e}", exc_info=True)
