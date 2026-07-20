@@ -537,11 +537,22 @@ class MpvPlayer:
         _song_in_progress is False) or when there is no next song
         (next_up_text is None, set by play()'s caller for the last queue row).
 
+        Also silent until _load_confirmed, for the same reason _wait_for_load
+        discards end events recorded before confirmation: play() sets
+        _song_in_progress BEFORE calling player.play(), and the file then
+        takes a while to load, so observations arriving in that window carry
+        the REPLACED file's time-remaining - the looping idle screensaver, or
+        the tail of the previous song. Those are routinely under the
+        threshold, which fired the overlay at the START of a song and, having
+        set _next_up_shown, suppressed it at the end where it belongs.
+
         Args:
             _name: Property name ("time-remaining"), unused.
             value: Seconds remaining, or None when mpv has no duration data
                 yet (e.g. just after a file starts loading).
         """
+        if not self._load_confirmed.is_set():
+            return
         with self._state_lock:
             if not self._song_in_progress or self._next_up_shown:
                 return
@@ -550,6 +561,7 @@ class MpvPlayer:
                 return
             self._next_up_shown = True
             player = self._player
+        logger.debug(f"Next-up overlay firing at time-remaining={value:.1f}s")
         if player is not None:
             try:
                 player.show_text(text, duration=int(NEXT_UP_DURATION * 1000))

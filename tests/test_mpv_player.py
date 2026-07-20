@@ -781,6 +781,39 @@ def test_overlay_shown_once_at_threshold(make_backend):
     assert result["outcome"] is PlaybackOutcome.FINISHED
 
 
+def test_overlay_ignores_time_remaining_before_load_confirms(make_backend):
+    """Stale observations during the load window never fire the overlay.
+
+    play() sets _song_in_progress before calling player.play(), so until the
+    new file confirms, mpv is still reporting the REPLACED file's
+    time-remaining - the looping idle screensaver or the previous song's
+    tail, routinely under the threshold. Firing on those showed the overlay
+    at the START of a song and then suppressed it at the end.
+    """
+    player, handle = make_backend()
+    handle.auto_load = False  # hold the backend in its pre-confirmation window
+    _add_video()
+    thread, result, _, _ = _start_play_with_next_up(
+        player, next_up_text="Up next: Song — for Bob"
+    )
+    assert _wait_until(lambda: handle.play_calls != [])
+    assert not player._load_confirmed.is_set()
+
+    handle.fire_time_remaining(3)  # the idle loop's tail, not this song's
+    assert handle.show_text_calls == [], "overlay fired before the file loaded"
+
+    handle.path = handle.play_calls[-1][0]  # mpv confirms the new file
+    assert player._load_confirmed.wait(2)
+
+    # The overlay is still armed and fires at the real threshold.
+    handle.fire_time_remaining(15)
+    assert handle.show_text_calls == [("Up next: Song — for Bob", 15000)]
+
+    handle.fire_end_file(b"eof")
+    thread.join(timeout=2)
+    assert result["outcome"] is PlaybackOutcome.FINISHED
+
+
 def test_overlay_not_shown_when_no_next_song(make_backend):
     """next_up_text=None (last song in queue) never triggers show_text."""
     player, handle = make_backend()
