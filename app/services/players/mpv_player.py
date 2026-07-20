@@ -574,9 +574,19 @@ class MpvPlayer:
         """Enumerate connected DRM video outputs (one entry per HDMI port).
 
         Walks /sys/class/drm/card*-*/status looking for connectors reporting
-        "connected". Each Raspberry Pi HDMI port is its own DRM card device
-        (not one card exposing multiple connectors), so device and connector
-        are always returned as a coupled pair describing one physical port.
+        "connected". Card and connector are parsed per-entry from each
+        directory name and returned as a coupled pair describing one physical
+        port, so this holds however the kernel groups ports into cards. On a
+        Pi 4/5 both HDMI ports are connectors on ONE card (card1-HDMI-A-1 and
+        card1-HDMI-A-2), which matters for select_output(): switching between
+        them is a same-drm_device change and therefore takes its
+        terminate-before-build path.
+
+        Connectors reporting anything other than "connected" (a port with
+        nothing plugged in, or the Writeback-N pseudo-connector reporting
+        "unknown") are omitted, so the admin dropdown cannot offer an output
+        mpv would fail to drive. Plugging a display in makes it appear on the
+        next call - the sysfs tree is read live, with no restart needed.
 
         Returns:
             List of {"drm_device": str, "drm_connector": str, "label": str}
