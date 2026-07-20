@@ -613,16 +613,61 @@ def test_list_video_outputs_ignores_unreadable_status(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_list_audio_outputs_returns_mpv_device_list(make_backend):
-    """Audio outputs come straight from mpv's own audio_device_list property."""
+def test_list_audio_outputs_returns_one_sysdefault_per_card(make_backend):
+    """The 43-entry mpv list collapses to auto + one entry per real card.
+
+    Mirrors the actual Pi list: 5 cards, each repeated as several PCMs, plus
+    mpv's compiled-in non-ALSA backends.
+    """
     player, handle = make_backend()
     handle.audio_device_list = [
-        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
         {"name": "auto", "description": "Autoselect device"},
+        {"name": "alsa", "description": "Default (alsa)"},
+        {"name": "alsa/plughw:CARD=Headphones,DEV=0", "description": "conversions"},
+        {"name": "alsa/default:CARD=Headphones", "description": "Default"},
+        {"name": "alsa/sysdefault:CARD=Headphones", "description": "bcm2835"},
+        {"name": "alsa/dmix:CARD=Headphones,DEV=0", "description": "mixing"},
+        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
+        {"name": "alsa/surround51:CARD=iBassoDCSeries,DEV=0", "description": "5.1"},
+        {"name": "alsa/iec958:CARD=iBassoDCSeries,DEV=0", "description": "S/PDIF"},
+        {"name": "alsa/sysdefault:CARD=vc4hdmi0", "description": "vc4-hdmi-0"},
+        {"name": "jack", "description": "Default (jack)"},
+        {"name": "sndio", "description": "Default (sndio)"},
     ]
     assert player.list_audio_outputs() == [
-        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
         {"name": "auto", "description": "Autoselect device"},
+        {"name": "alsa/sysdefault:CARD=Headphones", "description": "bcm2835"},
+        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
+        {"name": "alsa/sysdefault:CARD=vc4hdmi0", "description": "vc4-hdmi-0"},
+    ]
+
+
+def test_list_audio_outputs_keeps_the_configured_device(make_backend):
+    """The device currently in use survives the filter.
+
+    Guards the live Pi config (alsa/sysdefault:CARD=iBassoDCSeries): a filter
+    that dropped it would blank the admin dropdown's current selection.
+    """
+    player, handle = make_backend()
+    handle.audio_device_list = [
+        {"name": "auto", "description": "Autoselect device"},
+        {"name": "alsa/plughw:CARD=iBassoDCSeries,DEV=0", "description": "conversions"},
+        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
+    ]
+    names = [d["name"] for d in player.list_audio_outputs()]
+    assert "alsa/sysdefault:CARD=iBassoDCSeries" in names
+
+
+def test_list_audio_outputs_falls_back_when_no_sysdefault(make_backend):
+    """An unrecognised layout returns the raw list rather than nothing."""
+    player, handle = make_backend()
+    handle.audio_device_list = [
+        {"name": "auto", "description": "Autoselect device"},
+        {"name": "pulse", "description": "Default (pulse)"},
+    ]
+    assert player.list_audio_outputs() == [
+        {"name": "auto", "description": "Autoselect device"},
+        {"name": "pulse", "description": "Default (pulse)"},
     ]
 
 

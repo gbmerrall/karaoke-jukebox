@@ -608,14 +608,38 @@ class MpvPlayer:
         return outputs
 
     def list_audio_outputs(self) -> List[Dict[str, str]]:
-        """Enumerate ALSA audio outputs mpv itself can see.
+        """Enumerate audio outputs, one per physical ALSA card.
 
         Queries the persistent handle's audio-device-list property (mpv
-        already talks to ALSA), so no aplay/system-tool dependency is needed.
+        already talks to ALSA), so no aplay/system-tool dependency is needed,
+        then reduces it to one usable choice per card.
+
+        mpv's raw list is long and mostly redundant - on a Pi with two USB
+        audio devices it returns 43 entries for 5 real cards, because each
+        card reappears as sysdefault/plughw/default/dmix and (for USB DACs)
+        front/surround21..71/iec958. Offering all of those invites picking a
+        broken one: surround51 on a stereo DAC, or the jack/sdl/sndio backends
+        mpv reports as compiled in even with no such server running.
+
+        The filter keeps, in order:
+        - "auto", so mpv's own autoselect stays available.
+        - One alsa/sysdefault:CARD=<card> per card. sysdefault is ALSA's
+          per-card default: it honors the card's configuration and resamples,
+          so a video whose audio rate the hardware can't take natively still
+          opens. plughw would bypass card config and claim the card
+          exclusively; dmix fixes the rate; hw (which mpv does not even list
+          here) does no conversion at all.
+
+        NOTE: this deliberately does NOT map to `aplay -l`. That lists hw
+        card/device numbers, and mpv's list contains no hw: entries at all -
+        filtering to them would empty the dropdown. The entries here are
+        `aplay -L` PCM names, which is what mpv's audio-device option takes.
 
         Returns:
             List of {"name": str, "description": str} dicts (mpv's own audio
-            device shape). Empty if mpv is unavailable or the query fails.
+            device shape), one per card. Empty if mpv is unavailable or the
+            query fails. Falls back to the unfiltered list if no card-specific
+            entry is recognised, so an unfamiliar setup still gets a choice.
         """
         player = self._player
         if player is None:
@@ -625,10 +649,28 @@ class MpvPlayer:
         except Exception as e:
             logger.warning(f"Failed to query mpv audio device list: {e}")
             return []
-        return [
+
+        all_devices = [
             {"name": d.get("name", ""), "description": d.get("description", "")}
             for d in devices or []
         ]
+
+        preferred = []
+        seen_cards = set()
+        for device in all_devices:
+            match = re.match(r"^alsa/sysdefault:CARD=(.+)$", device["name"])
+            if match is None or match.group(1) in seen_cards:
+                continue
+            seen_cards.add(match.group(1))
+            preferred.append(device)
+
+        if not preferred:
+            # Unrecognised layout (non-ALSA build, or a card exposing no
+            # sysdefault PCM): a long list beats an empty one.
+            return all_devices
+
+        auto = [d for d in all_devices if d["name"] == "auto"]
+        return auto + preferred
 
     # ------------------------------------------------------------------
     # Idle screensaver
