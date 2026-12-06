@@ -61,9 +61,22 @@ class FakeMpvHandle:
 
         return decorator
 
+    def observe_property(self, name, fn):
+        self.observers[name] = fn
+
     def property_observer(self, name):
+        """Mirrors python-mpv's decorator, INCLUDING its bound-method trap.
+
+        The real decorator stashes an unobserve helper on the callback
+        itself, which raises AttributeError for a bound method (no
+        __dict__). Reproduced here so production code that reaches for the
+        decorator instead of observe_property fails in tests too, rather
+        than only on the Pi at startup.
+        """
+
         def decorator(fn):
-            self.observers[name] = fn
+            self.observe_property(name, fn)
+            fn.unobserve_mpv_properties = lambda: None
             return fn
 
         return decorator
@@ -600,16 +613,61 @@ def test_list_video_outputs_ignores_unreadable_status(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_list_audio_outputs_returns_mpv_device_list(make_backend):
-    """Audio outputs come straight from mpv's own audio_device_list property."""
+def test_list_audio_outputs_returns_one_sysdefault_per_card(make_backend):
+    """The 43-entry mpv list collapses to auto + one entry per real card.
+
+    Mirrors the actual Pi list: 5 cards, each repeated as several PCMs, plus
+    mpv's compiled-in non-ALSA backends.
+    """
     player, handle = make_backend()
     handle.audio_device_list = [
-        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
         {"name": "auto", "description": "Autoselect device"},
+        {"name": "alsa", "description": "Default (alsa)"},
+        {"name": "alsa/plughw:CARD=Headphones,DEV=0", "description": "conversions"},
+        {"name": "alsa/default:CARD=Headphones", "description": "Default"},
+        {"name": "alsa/sysdefault:CARD=Headphones", "description": "bcm2835"},
+        {"name": "alsa/dmix:CARD=Headphones,DEV=0", "description": "mixing"},
+        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
+        {"name": "alsa/surround51:CARD=iBassoDCSeries,DEV=0", "description": "5.1"},
+        {"name": "alsa/iec958:CARD=iBassoDCSeries,DEV=0", "description": "S/PDIF"},
+        {"name": "alsa/sysdefault:CARD=vc4hdmi0", "description": "vc4-hdmi-0"},
+        {"name": "jack", "description": "Default (jack)"},
+        {"name": "sndio", "description": "Default (sndio)"},
     ]
     assert player.list_audio_outputs() == [
-        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
         {"name": "auto", "description": "Autoselect device"},
+        {"name": "alsa/sysdefault:CARD=Headphones", "description": "bcm2835"},
+        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
+        {"name": "alsa/sysdefault:CARD=vc4hdmi0", "description": "vc4-hdmi-0"},
+    ]
+
+
+def test_list_audio_outputs_keeps_the_configured_device(make_backend):
+    """The device currently in use survives the filter.
+
+    Guards the live Pi config (alsa/sysdefault:CARD=iBassoDCSeries): a filter
+    that dropped it would blank the admin dropdown's current selection.
+    """
+    player, handle = make_backend()
+    handle.audio_device_list = [
+        {"name": "auto", "description": "Autoselect device"},
+        {"name": "alsa/plughw:CARD=iBassoDCSeries,DEV=0", "description": "conversions"},
+        {"name": "alsa/sysdefault:CARD=iBassoDCSeries", "description": "USB DAC"},
+    ]
+    names = [d["name"] for d in player.list_audio_outputs()]
+    assert "alsa/sysdefault:CARD=iBassoDCSeries" in names
+
+
+def test_list_audio_outputs_falls_back_when_no_sysdefault(make_backend):
+    """An unrecognised layout returns the raw list rather than nothing."""
+    player, handle = make_backend()
+    handle.audio_device_list = [
+        {"name": "auto", "description": "Autoselect device"},
+        {"name": "pulse", "description": "Default (pulse)"},
+    ]
+    assert player.list_audio_outputs() == [
+        {"name": "auto", "description": "Autoselect device"},
+        {"name": "pulse", "description": "Default (pulse)"},
     ]
 
 
@@ -763,6 +821,60 @@ def test_overlay_shown_once_at_threshold(make_backend):
     assert handle.show_text_calls == [("Up next: Song — for Bob", 15000)]
     handle.fire_time_remaining(10)  # still above zero, must not fire again
     assert handle.show_text_calls == [("Up next: Song — for Bob", 15000)]
+    handle.fire_end_file(b"eof")
+    thread.join(timeout=2)
+    assert result["outcome"] is PlaybackOutcome.FINISHED
+
+
+def test_overlay_timings_come_from_settings(make_backend, monkeypatch):
+    """NEXT_UP_THRESHOLD / NEXT_UP_DURATION drive the trigger and display time."""
+    monkeypatch.setattr(settings, "next_up_threshold", 30.0)
+    monkeypatch.setattr(settings, "next_up_duration", 5.0)
+    player, handle = make_backend()
+    _add_video()
+    thread, result, _, _ = _start_play_with_next_up(
+        player, next_up_text="Up next: Song — for Bob"
+    )
+    assert player._load_confirmed.wait(2)
+
+    handle.fire_time_remaining(35)  # above the raised threshold
+    assert handle.show_text_calls == []
+    handle.fire_time_remaining(30)  # at it: fires, for the configured 5s
+    assert handle.show_text_calls == [("Up next: Song — for Bob", 5000)]
+
+    handle.fire_end_file(b"eof")
+    thread.join(timeout=2)
+    assert result["outcome"] is PlaybackOutcome.FINISHED
+
+
+def test_overlay_ignores_time_remaining_before_load_confirms(make_backend):
+    """Stale observations during the load window never fire the overlay.
+
+    play() sets _song_in_progress before calling player.play(), so until the
+    new file confirms, mpv is still reporting the REPLACED file's
+    time-remaining - the looping idle screensaver or the previous song's
+    tail, routinely under the threshold. Firing on those showed the overlay
+    at the START of a song and then suppressed it at the end.
+    """
+    player, handle = make_backend()
+    handle.auto_load = False  # hold the backend in its pre-confirmation window
+    _add_video()
+    thread, result, _, _ = _start_play_with_next_up(
+        player, next_up_text="Up next: Song — for Bob"
+    )
+    assert _wait_until(lambda: handle.play_calls != [])
+    assert not player._load_confirmed.is_set()
+
+    handle.fire_time_remaining(3)  # the idle loop's tail, not this song's
+    assert handle.show_text_calls == [], "overlay fired before the file loaded"
+
+    handle.path = handle.play_calls[-1][0]  # mpv confirms the new file
+    assert player._load_confirmed.wait(2)
+
+    # The overlay is still armed and fires at the real threshold.
+    handle.fire_time_remaining(15)
+    assert handle.show_text_calls == [("Up next: Song — for Bob", 15000)]
+
     handle.fire_end_file(b"eof")
     thread.join(timeout=2)
     assert result["outcome"] is PlaybackOutcome.FINISHED

@@ -190,6 +190,12 @@ PLAYER_BACKEND=mpv
 # (black screen when idle).
 IDLE_VIDEO_PATH=./data/idle.mp4
 
+# Optional: the "up next" overlay naming whose turn is next. THRESHOLD is how
+# many seconds before the end of the current song it appears; DURATION is how
+# long it stays on screen (both default to 15).
+NEXT_UP_THRESHOLD=15
+NEXT_UP_DURATION=15
+
 # Single-admin-only mode (default: false). When enabled, only the admin account
 # can log in, and the admin panel gains a search-and-queue card for queueing
 # songs on behalf of participants.

@@ -87,3 +87,25 @@ def test_idle_video_path_parses_to_path():
     assert _make(idle_video_path="./data/idle.mp4").idle_video_path == Path(
         "data/idle.mp4"
     )
+
+
+def test_next_up_timings_default_to_15_seconds():
+    """Unset NEXT_UP_* keeps the original hard-coded overlay behaviour."""
+    settings = _make()
+    assert settings.next_up_threshold == 15.0
+    assert settings.next_up_duration == 15.0
+
+
+def test_next_up_timings_are_configurable():
+    """Both overlay timings can be tuned independently from .env."""
+    settings = _make(next_up_threshold="20", next_up_duration="8.5")
+    assert settings.next_up_threshold == 20.0
+    assert settings.next_up_duration == 8.5
+
+
+@pytest.mark.parametrize("field", ["next_up_threshold", "next_up_duration"])
+@pytest.mark.parametrize("bad", [0, -5])
+def test_non_positive_next_up_timings_rejected(field, bad):
+    """0 or negative would silently disable the overlay - fail at startup."""
+    with pytest.raises(ValidationError):
+        _make(**{field: bad})

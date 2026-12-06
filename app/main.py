@@ -70,6 +70,9 @@ async def lifespan(app: FastAPI):
     logging.getLogger().setLevel(log_level)
     logger.info(f"Log level set to: {settings.log_level}")
 
+    # supreess aiosqlite output
+    logging.getLogger("aiosqlite").setLevel(logging.WARNING)
+
     # Initialize database
     logger.info("Initializing database...")
     await init_db()

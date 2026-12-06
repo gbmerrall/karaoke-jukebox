@@ -52,8 +52,10 @@ MPV_OPTIONS = {
 IDLE_DELAY = 15.0  # seconds of nothing playing before the screensaver starts
 POLL_INTERVAL = 0.2  # seconds between checks in the play() wait loops
 LOAD_TIMEOUT = 10.0  # seconds for mpv to confirm a file loaded (else FAILED)
-NEXT_UP_THRESHOLD = 15.0  # seconds of time-remaining that triggers the overlay
-NEXT_UP_DURATION = 15.0  # seconds the overlay stays on screen
+# The "up next" overlay's trigger point and on-screen time are read from
+# settings at fire time (NEXT_UP_THRESHOLD / NEXT_UP_DURATION in .env), not
+# captured here: settings.data_dir and friends can be overridden after this
+# module is imported, and tests monkeypatch them per-case.
 OSD_FONT_FILENAME = "Roboto-Regular.ttf"  # expected under osd_fonts_dir (data/)
 
 # libmpv numeric end-file reason codes (mpv_end_file_reason in client.h).
@@ -166,7 +168,11 @@ class MpvPlayer:
                 import mpv as mpv_module  # ty: ignore[unresolved-import]
             player = mpv_module.MPV(**options)
             player.event_callback("end-file")(self._on_end_file)
-            player.property_observer("time-remaining")(self._on_time_remaining)
+            # observe_property, not the property_observer decorator: the
+            # decorator stashes an unobserve helper ON the callback, which
+            # fails for a bound method (no __dict__). event_callback above is
+            # safe because it sets its helper on an internal wrapper instead.
+            player.observe_property("time-remaining", self._on_time_remaining)
             return player
         except Exception as e:
             logger.error(f"mpv initialization failed: {e}", exc_info=True)
@@ -533,22 +539,34 @@ class MpvPlayer:
         _song_in_progress is False) or when there is no next song
         (next_up_text is None, set by play()'s caller for the last queue row).
 
+        Also silent until _load_confirmed, for the same reason _wait_for_load
+        discards end events recorded before confirmation: play() sets
+        _song_in_progress BEFORE calling player.play(), and the file then
+        takes a while to load, so observations arriving in that window carry
+        the REPLACED file's time-remaining - the looping idle screensaver, or
+        the tail of the previous song. Those are routinely under the
+        threshold, which fired the overlay at the START of a song and, having
+        set _next_up_shown, suppressed it at the end where it belongs.
+
         Args:
             _name: Property name ("time-remaining"), unused.
             value: Seconds remaining, or None when mpv has no duration data
                 yet (e.g. just after a file starts loading).
         """
+        if not self._load_confirmed.is_set():
+            return
         with self._state_lock:
             if not self._song_in_progress or self._next_up_shown:
                 return
             text = self._next_up_text
-            if text is None or value is None or value > NEXT_UP_THRESHOLD:
+            if text is None or value is None or value > settings.next_up_threshold:
                 return
             self._next_up_shown = True
             player = self._player
+        logger.debug(f"Next-up overlay firing at time-remaining={value:.1f}s")
         if player is not None:
             try:
-                player.show_text(text, duration=int(NEXT_UP_DURATION * 1000))
+                player.show_text(text, duration=int(settings.next_up_duration * 1000))
             except Exception as e:
                 logger.warning(f"Failed to show next-up overlay: {e}")
 
@@ -556,9 +574,19 @@ class MpvPlayer:
         """Enumerate connected DRM video outputs (one entry per HDMI port).
 
         Walks /sys/class/drm/card*-*/status looking for connectors reporting
-        "connected". Each Raspberry Pi HDMI port is its own DRM card device
-        (not one card exposing multiple connectors), so device and connector
-        are always returned as a coupled pair describing one physical port.
+        "connected". Card and connector are parsed per-entry from each
+        directory name and returned as a coupled pair describing one physical
+        port, so this holds however the kernel groups ports into cards. On a
+        Pi 4/5 both HDMI ports are connectors on ONE card (card1-HDMI-A-1 and
+        card1-HDMI-A-2), which matters for select_output(): switching between
+        them is a same-drm_device change and therefore takes its
+        terminate-before-build path.
+
+        Connectors reporting anything other than "connected" (a port with
+        nothing plugged in, or the Writeback-N pseudo-connector reporting
+        "unknown") are omitted, so the admin dropdown cannot offer an output
+        mpv would fail to drive. Plugging a display in makes it appear on the
+        next call - the sysfs tree is read live, with no restart needed.
 
         Returns:
             List of {"drm_device": str, "drm_connector": str, "label": str}
@@ -590,14 +618,38 @@ class MpvPlayer:
         return outputs
 
     def list_audio_outputs(self) -> List[Dict[str, str]]:
-        """Enumerate ALSA audio outputs mpv itself can see.
+        """Enumerate audio outputs, one per physical ALSA card.
 
         Queries the persistent handle's audio-device-list property (mpv
-        already talks to ALSA), so no aplay/system-tool dependency is needed.
+        already talks to ALSA), so no aplay/system-tool dependency is needed,
+        then reduces it to one usable choice per card.
+
+        mpv's raw list is long and mostly redundant - on a Pi with two USB
+        audio devices it returns 43 entries for 5 real cards, because each
+        card reappears as sysdefault/plughw/default/dmix and (for USB DACs)
+        front/surround21..71/iec958. Offering all of those invites picking a
+        broken one: surround51 on a stereo DAC, or the jack/sdl/sndio backends
+        mpv reports as compiled in even with no such server running.
+
+        The filter keeps, in order:
+        - "auto", so mpv's own autoselect stays available.
+        - One alsa/sysdefault:CARD=<card> per card. sysdefault is ALSA's
+          per-card default: it honors the card's configuration and resamples,
+          so a video whose audio rate the hardware can't take natively still
+          opens. plughw would bypass card config and claim the card
+          exclusively; dmix fixes the rate; hw (which mpv does not even list
+          here) does no conversion at all.
+
+        NOTE: this deliberately does NOT map to `aplay -l`. That lists hw
+        card/device numbers, and mpv's list contains no hw: entries at all -
+        filtering to them would empty the dropdown. The entries here are
+        `aplay -L` PCM names, which is what mpv's audio-device option takes.
 
         Returns:
             List of {"name": str, "description": str} dicts (mpv's own audio
-            device shape). Empty if mpv is unavailable or the query fails.
+            device shape), one per card. Empty if mpv is unavailable or the
+            query fails. Falls back to the unfiltered list if no card-specific
+            entry is recognised, so an unfamiliar setup still gets a choice.
         """
         player = self._player
         if player is None:
@@ -607,10 +659,28 @@ class MpvPlayer:
         except Exception as e:
             logger.warning(f"Failed to query mpv audio device list: {e}")
             return []
-        return [
+
+        all_devices = [
             {"name": d.get("name", ""), "description": d.get("description", "")}
             for d in devices or []
         ]
+
+        preferred = []
+        seen_cards = set()
+        for device in all_devices:
+            match = re.match(r"^alsa/sysdefault:CARD=(.+)$", device["name"])
+            if match is None or match.group(1) in seen_cards:
+                continue
+            seen_cards.add(match.group(1))
+            preferred.append(device)
+
+        if not preferred:
+            # Unrecognised layout (non-ALSA build, or a card exposing no
+            # sysdefault PCM): a long list beats an empty one.
+            return all_devices
+
+        auto = [d for d in all_devices if d["name"] == "auto"]
+        return auto + preferred
 
     # ------------------------------------------------------------------
     # Idle screensaver
